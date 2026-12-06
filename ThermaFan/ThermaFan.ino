@@ -9,9 +9,16 @@ FirebaseData fbdo;
 FirebaseAuth auth;
 FirebaseConfig config;
 
+// Hardware Pins
+#define LED_PIN 2 // Safe output pin (GPIO 2 - connects to external LED & built-in LED)
+
 // Non-blocking timer tracking
 unsigned long lastFirebaseUpdate = 0;
-const unsigned long FIREBASE_INTERVAL_MS = 5000; // Run every 5 seconds without blocking
+const unsigned long FIREBASE_INTERVAL_MS = 1000; // 1-second interval for real-time responsiveness
+
+// LED state tracking
+String currentCommand = "OFF";
+String actualLedState = "OFF";
 
 void onWiFiEvent(WiFiEvent_t event) {
   switch (event) {
@@ -77,6 +84,7 @@ void syncTime() {
 
 void initFirebase() {
   // Set Firebase host and legacy token / secret
+  config.database_url = FIREBASE_HOST;
   config.host = FIREBASE_HOST;
   config.signer.tokens.legacy_token = FIREBASE_AUTH;
 
@@ -100,37 +108,64 @@ void setup() {
   Serial.begin(115200);
   delay(1000); // Startup settle delay
 
+  // Initialize LED GPIO pin
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW); // Default to OFF
+
   initWiFi();
   syncTime();
   initFirebase();
+
+  Serial.println("==========================================");
+  Serial.println("   System Ready: Listening for LED Commands");
+  Serial.println("==========================================");
 }
 
 void handleFirebaseTasks() {
-  // Execute only if Firebase client is ready and interval has elapsed
-  if (Firebase.ready() && (millis() - lastFirebaseUpdate >= FIREBASE_INTERVAL_MS || lastFirebaseUpdate == 0)) {
+  if (!Firebase.ready()) return;
+
+  if (millis() - lastFirebaseUpdate >= FIREBASE_INTERVAL_MS || lastFirebaseUpdate == 0) {
     lastFirebaseUpdate = millis();
 
-    int testValue = 42;
+    // 1. Retrieve the LED command from Firebase
+    if (Firebase.getString(fbdo, "/led_control/command")) {
+      String cmd = fbdo.stringData();
+      cmd.trim();
+      cmd.toUpperCase();
 
-    // Test write
-    Serial.printf("[Firebase] Writing value %d to /test/data...\n", testValue);
-    if (Firebase.setInt(fbdo, "/test/data", testValue)) {
-      Serial.println("[Firebase] Data written successfully!");
-      Serial.print("Path: ");
-      Serial.println(fbdo.dataPath());
-      Serial.print("Type: ");
-      Serial.println(fbdo.dataType());
+      // Check if command is valid
+      if (cmd == "ON") {
+        if (actualLedState != "ON") {
+          digitalWrite(LED_PIN, HIGH);
+          actualLedState = "ON";
+          Serial.println("[LED] State Changed -> ON (GPIO 2 HIGH)");
+        }
+      } else if (cmd == "OFF") {
+        if (actualLedState != "OFF") {
+          digitalWrite(LED_PIN, LOW);
+          actualLedState = "OFF";
+          Serial.println("[LED] State Changed -> OFF (GPIO 2 LOW)");
+        }
+      } else {
+        // Safe handling of invalid command (avoids crash per requirement 8)
+        Serial.printf("[LED] Warning: Unknown command received: '%s'\n", cmd.c_str());
+      }
+      currentCommand = cmd;
     } else {
-      Serial.printf("[Firebase] Write failed: %s\n", fbdo.errorReason().c_str());
+      Serial.printf("[Firebase] Read command failed: %s\n", fbdo.errorReason().c_str());
     }
 
-    // Test read
-    Serial.println("[Firebase] Reading from /test/data...");
-    if (Firebase.getInt(fbdo, "/test/data")) {
-      Serial.printf("[Firebase] Read value: %d\n", fbdo.intData());
-    } else {
-      Serial.printf("[Firebase] Read failed: %s\n", fbdo.errorReason().c_str());
+    // 2. Report actual LED state back to Firebase
+    if (!Firebase.setString(fbdo, "/led_control/status", actualLedState)) {
+      Serial.printf("[Firebase] Send status failed: %s\n", fbdo.errorReason().c_str());
     }
+
+    // 3. Report heartbeat/online status and timestamp
+    Firebase.setBool(fbdo, "/led_control/online", true);
+    Firebase.setInt(fbdo, "/led_control/last_seen", (int)time(nullptr));
+
+    Serial.printf("[Heartbeat] CMD: %s | LED: %s | Online: true | RSSI: %d dBm\n",
+                  currentCommand.c_str(), actualLedState.c_str(), WiFi.RSSI());
   }
 }
 

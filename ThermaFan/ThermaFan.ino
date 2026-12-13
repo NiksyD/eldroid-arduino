@@ -1,34 +1,123 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <DHT.h>
+#include <ESP32Servo.h>
 #include <FirebaseESP32.h>
 
-// Load sensitive credentials
+// Load sensitive credentials (WIFI_SSID, WIFI_PASSWORD, FIREBASE_HOST, FIREBASE_AUTH)
 #include "secrets.h"
+
+// ==========================================
+// 📌 PIN CONFIGURATION (Matches Hardware Team)
+// ==========================================
+#define SDA_PIN         21   // GPIO 21 - AMG8833 SDA
+#define SCL_PIN         22   // GPIO 22 - AMG8833 SCL
+#define DHT_PIN         4    // GPIO 4  - DHT22 Data
+#define SERVO_PIN       18   // GPIO 18 - SG90 Servo Signal
+#define ENA             25   // GPIO 25 - L298N ENA (PWM Speed)
+#define IN1             26   // GPIO 26 - L298N IN1
+#define IN2             27   // GPIO 27 - L298N IN2
+#define LED_PIN         2    // GPIO 2  - ESP32 Onboard LED
+
+#define FIREBASE_PROJECT_ID "eldroid-fd72d"
+#define FAN_DOC_PATH        "fans/thermafan_01"
+#define AMG8833_ADDR        0x69
+
+// ==========================================
+// ⚙️ TRACKING SETTINGS
+// ==========================================
+const int MIN_ANGLE = 35;
+const int MAX_ANGLE = 145;
+const float DETECTION_THRESHOLD = 2.0;
+const unsigned long TARGET_TIMEOUT = 4000;
+const unsigned long SENSOR_INTERVAL = 250;
+const unsigned long DHT_INTERVAL = 2000;
+const unsigned long FIRESTORE_INTERVAL = 2000;
+const float DEAD_BAND = 0.8;
+const float TRACKING_GAIN = 2.0;
+
+// Hardware objects
+DHT dht(DHT_PIN, DHT22);
+Servo fanServo;
 
 // Firebase objects
 FirebaseData fbdo;
 FirebaseAuth auth;
 FirebaseConfig config;
 
-// Hardware Pins
-#define LED_PIN 2 // Safe output pin (GPIO 2 - connects to external LED & built-in LED)
+// Timers
+unsigned long lastSensorRead = 0;
+unsigned long lastDHTRead = 0;
+unsigned long lastFirestoreSync = 0;
+unsigned long lastTargetTime = 0;
 
-// Non-blocking timer tracking
-unsigned long lastFirebaseUpdate = 0;
-const unsigned long FIREBASE_INTERVAL_MS = 1000; // 1-second interval for real-time responsiveness
+// Live telemetry state
+float ambientTemp = 27.0;
+float humidity = 65.0;
+float thermalPixels[64];
+bool amgConnected = false;
+bool isPersonDetected = false;
+float personAngle = 90.0;
+int fanAngle = 90;
+bool fanPower = false;
+int fanSpeed = 0; // 0=OFF, 1=LOW, 2=MED, 3=HIGH, 4=TURBO
 
-// LED state tracking
-String currentCommand = "OFF";
-String actualLedState = "OFF";
+// ==========================================
+// 🌡️ AMG8833 I2C HELPER
+// ==========================================
+bool readAMGPixels(float pixels[64]) {
+  for (int block = 0; block < 4; block++) {
+    Wire.beginTransmission(AMG8833_ADDR);
+    Wire.write(0x80 + (block * 32));
+    if (Wire.endTransmission(false) != 0) return false;
+    Wire.requestFrom(AMG8833_ADDR, 32);
+    if (Wire.available() < 32) return false;
+
+    for (int i = 0; i < 16; i++) {
+      int idx = block * 16 + i;
+      uint8_t low = Wire.read();
+      uint8_t high = Wire.read();
+      int16_t raw = ((high & 0x07) << 8) | low;
+      if (high & 0x08) raw -= 2048;
+      pixels[idx] = raw * 0.25;
+    }
+  }
+  return true;
+}
+
+void setFan(bool state, int speedLevel) {
+  fanPower = state;
+  fanSpeed = state ? speedLevel : 0;
+
+  if (state && speedLevel > 0) {
+    digitalWrite(IN1, HIGH);
+    digitalWrite(IN2, LOW);
+    int pwm = 160;
+    if (speedLevel == 1) pwm = 100;
+    else if (speedLevel == 2) pwm = 160;
+    else if (speedLevel == 3) pwm = 210;
+    else if (speedLevel >= 4) pwm = 255;
+    analogWrite(ENA, pwm);
+    digitalWrite(LED_PIN, HIGH);
+  } else {
+    analogWrite(ENA, 0);
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+    digitalWrite(LED_PIN, LOW);
+  }
+}
+
+void setServo(int angle) {
+  fanAngle = constrain(angle, MIN_ANGLE, MAX_ANGLE);
+  fanServo.write(fanAngle);
+}
 
 void onWiFiEvent(WiFiEvent_t event) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      Serial.println();
-      Serial.println("[Wi-Fi] Status: Connected!");
-      Serial.printf("[Wi-Fi] Connected to: %s\n", WiFi.SSID().c_str());
-      Serial.printf("[Wi-Fi] IP Address:   %s\n", WiFi.localIP().toString().c_str());
-      Serial.printf("[Wi-Fi] Signal (RSSI): %d dBm\n", WiFi.RSSI());
-      Serial.println("------------------------------------------");
+      Serial.println("\n[Wi-Fi] Connected! IP: " + WiFi.localIP().toString());
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       Serial.println("[Wi-Fi] Disconnected. Reconnecting...");
@@ -39,139 +128,173 @@ void onWiFiEvent(WiFiEvent_t event) {
 }
 
 void initWiFi() {
-  Serial.println();
-  Serial.println("==========================================");
-  Serial.println("   ThermaFan ESP32 System Initializing    ");
-  Serial.println("==========================================");
-
   WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("Connecting to Wi-Fi: %s", WIFI_SSID);
-
-  unsigned long startAttemptTime = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < 15000) {
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
     delay(500);
     Serial.print(".");
   }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\n[Wi-Fi] Connecting in background...");
-  }
-}
-
-void syncTime() {
-  // SSL needs accurate time for certificate validation
-  configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
-  Serial.print("[NTP] Syncing clock");
-  time_t now = time(nullptr);
-  unsigned long startAttempt = millis();
-  while (now < 1000000 && millis() - startAttempt < 10000) {
-    delay(300);
-    Serial.print(".");
-    now = time(nullptr);
-  }
   Serial.println();
-  if (now > 1000000) {
-    struct tm timeinfo;
-    localtime_r(&now, &timeinfo);
-    Serial.printf("[NTP] Time synced: %s", asctime(&timeinfo));
-  } else {
-    Serial.println("[NTP] Time sync pending, continuing...");
-  }
 }
 
 void initFirebase() {
-  // Set Firebase host and legacy token / secret
   config.database_url = FIREBASE_HOST;
   config.host = FIREBASE_HOST;
   config.signer.tokens.legacy_token = FIREBASE_AUTH;
-
-  // SSL Buffer configurations
   fbdo.setBSSLBufferSize(4096, 1024);
   fbdo.setResponseSize(2048);
-
-  // Auto-reconnect handling
-  config.timeout.wifiReconnect = 10 * 1000;
+  config.timeout.wifiReconnect = 10000;
   Firebase.reconnectNetwork(true);
-
-  // Initialize Firebase client
   Firebase.begin(&config, &auth);
-  Firebase.setReadTimeout(fbdo, 1000 * 60);
-  Firebase.setwriteSizeLimit(fbdo, "tiny");
+  Serial.println("[Firebase] Initialized.");
+}
 
-  Serial.println("Firebase initialized.");
+void readDHT() {
+  if (millis() - lastDHTRead < DHT_INTERVAL) return;
+  lastDHTRead = millis();
+
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  if (!isnan(t)) ambientTemp = t;
+  if (!isnan(h)) humidity = h;
+}
+
+void readThermalSensor() {
+  if (millis() - lastSensorRead < SENSOR_INTERVAL) return;
+  lastSensorRead = millis();
+
+  if (!readAMGPixels(thermalPixels)) {
+    amgConnected = false;
+    return;
+  }
+  amgConnected = true;
+
+  float total = 0;
+  for (int i = 0; i < 64; i++) total += thermalPixels[i];
+  float averageTemp = total / 64.0;
+
+  float weightedX = 0;
+  float totalWeight = 0;
+  float highestTemp = -100;
+
+  for (int y = 0; y < 8; y++) {
+    for (int x = 0; x < 8; x++) {
+      float temp = thermalPixels[y * 8 + x];
+      if (temp > highestTemp) highestTemp = temp;
+
+      float difference = temp - averageTemp;
+      if (difference > DETECTION_THRESHOLD) {
+        weightedX += x * difference;
+        totalWeight += difference;
+      }
+    }
+  }
+
+  if (totalWeight > 0 && highestTemp > 27.0) {
+    float centerX = weightedX / totalWeight;
+    float targetOffset = centerX - 3.5;
+    personAngle = (centerX / 7.0) * 180.0;
+    isPersonDetected = true;
+    lastTargetTime = millis();
+
+    if (abs(targetOffset) > DEAD_BAND) {
+      int adjustment = round(targetOffset * TRACKING_GAIN);
+      setServo(fanAngle + adjustment);
+    }
+
+    int speed = 1;
+    if (highestTemp > 35.0) speed = 4;
+    else if (highestTemp > 33.5) speed = 3;
+    else if (highestTemp > 32.0) speed = 2;
+    setFan(true, speed);
+  } else if (millis() - lastTargetTime > TARGET_TIMEOUT) {
+    isPersonDetected = false;
+    setFan(false, 0);
+  }
+}
+
+void syncToFirestore() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastFirestoreSync < FIRESTORE_INTERVAL) return;
+  lastFirestoreSync = millis();
+
+  FirebaseJson content;
+  content.set("fields/ambientTemperature/doubleValue", ambientTemp);
+  content.set("fields/isPersonDetected/booleanValue", isPersonDetected);
+  content.set("fields/personAngle/doubleValue", personAngle);
+  content.set("fields/fanPower/booleanValue", fanPower);
+  content.set("fields/fanSpeed/integerValue", String(fanSpeed));
+  content.set("fields/fanAngle/doubleValue", (double)fanAngle);
+  content.set("fields/isOnline/booleanValue", true);
+
+  if (amgConnected) {
+    FirebaseJsonArray arr;
+    for (int i = 0; i < 64; i++) {
+      FirebaseJson val;
+      val.set("doubleValue", thermalPixels[i]);
+      arr.add(val);
+    }
+    content.set("fields/thermalMatrix/arrayValue/values", arr);
+  }
+
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/" + String(FAN_DOC_PATH) +
+               "?updateMask.fieldPaths=ambientTemperature"
+               "&updateMask.fieldPaths=isPersonDetected"
+               "&updateMask.fieldPaths=personAngle"
+               "&updateMask.fieldPaths=fanPower"
+               "&updateMask.fieldPaths=fanSpeed"
+               "&updateMask.fieldPaths=fanAngle"
+               "&updateMask.fieldPaths=isOnline";
+  if (amgConnected) {
+    url += "&updateMask.fieldPaths=thermalMatrix";
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.PATCH(content.raw());
+    if (httpCode > 0 && httpCode < 300) {
+      Serial.printf("[Firestore] Synced! Temp: %.1fC | Target: %s (%.0f°) | Fan: %d\n",
+                    ambientTemp, isPersonDetected ? "YES" : "NO", personAngle, fanSpeed);
+    } else {
+      Serial.printf("[Firestore] Sync error (%d): %s\n", httpCode, http.getString().c_str());
+    }
+    http.end();
+  }
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(1000); // Startup settle delay
+  delay(1000);
 
-  // Initialize LED GPIO pin
   pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, LOW); // Default to OFF
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  setFan(false, 0);
+
+  dht.begin();
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setTimeOut(50);
+  Wire.setClock(100000);
+
+  fanServo.setPeriodHertz(50);
+  fanServo.attach(SERVO_PIN, 500, 2400);
+  setServo(90);
 
   initWiFi();
-  syncTime();
   initFirebase();
-
-  Serial.println("==========================================");
-  Serial.println("   System Ready: Listening for LED Commands");
-  Serial.println("==========================================");
-}
-
-void handleFirebaseTasks() {
-  if (!Firebase.ready()) return;
-
-  if (millis() - lastFirebaseUpdate >= FIREBASE_INTERVAL_MS || lastFirebaseUpdate == 0) {
-    lastFirebaseUpdate = millis();
-
-    // 1. Retrieve the LED command from Firebase
-    if (Firebase.getString(fbdo, "/led_control/command")) {
-      String cmd = fbdo.stringData();
-      cmd.trim();
-      cmd.toUpperCase();
-
-      // Check if command is valid
-      if (cmd == "ON") {
-        if (actualLedState != "ON") {
-          digitalWrite(LED_PIN, HIGH);
-          actualLedState = "ON";
-          Serial.println("[LED] State Changed -> ON (GPIO 2 HIGH)");
-        }
-      } else if (cmd == "OFF") {
-        if (actualLedState != "OFF") {
-          digitalWrite(LED_PIN, LOW);
-          actualLedState = "OFF";
-          Serial.println("[LED] State Changed -> OFF (GPIO 2 LOW)");
-        }
-      } else {
-        // Safe handling of invalid command (avoids crash per requirement 8)
-        Serial.printf("[LED] Warning: Unknown command received: '%s'\n", cmd.c_str());
-      }
-      currentCommand = cmd;
-    } else {
-      Serial.printf("[Firebase] Read command failed: %s\n", fbdo.errorReason().c_str());
-    }
-
-    // 2. Report actual LED state back to Firebase
-    if (!Firebase.setString(fbdo, "/led_control/status", actualLedState)) {
-      Serial.printf("[Firebase] Send status failed: %s\n", fbdo.errorReason().c_str());
-    }
-
-    // 3. Report heartbeat/online status and timestamp
-    Firebase.setBool(fbdo, "/led_control/online", true);
-    Firebase.setInt(fbdo, "/led_control/last_seen", (int)time(nullptr));
-
-    Serial.printf("[Heartbeat] CMD: %s | LED: %s | Online: true | RSSI: %d dBm\n",
-                  currentCommand.c_str(), actualLedState.c_str(), WiFi.RSSI());
-  }
 }
 
 void loop() {
-  // 1. Maintain Firebase non-blocking read/write operations
-  handleFirebaseTasks();
-
-  // 2. Add your fan control and sensor readings here (runs smooth and unblocked)
+  readDHT();
+  readThermalSensor();
+  syncToFirestore();
 }

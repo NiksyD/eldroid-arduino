@@ -53,7 +53,7 @@ unsigned long lastDHTRead = 0;
 unsigned long lastFirestoreSync = 0;
 unsigned long lastTargetTime = 0;
 
-// Live telemetry state
+// Live telemetry & command state
 float ambientTemp = 27.0;
 float humidity = 65.0;
 float thermalPixels[64];
@@ -61,8 +61,11 @@ bool amgConnected = false;
 bool isPersonDetected = false;
 float personAngle = 90.0;
 int fanAngle = 90;
-bool fanPower = false;
-int fanSpeed = 0; // 0=OFF, 1=LOW, 2=MED, 3=HIGH, 4=TURBO
+bool fanPower = true;
+int fanSpeed = 2; // 0=OFF, 1=LOW, 2=MED, 3=HIGH
+String currentMode = "auto"; // "auto" or "manual"
+unsigned long lastCommandFetch = 0;
+const unsigned long COMMAND_FETCH_INTERVAL = 2000;
 
 // ==========================================
 // 🌡️ AMG8833 I2C HELPER
@@ -96,9 +99,8 @@ void setFan(bool state, int speedLevel) {
     digitalWrite(IN2, LOW);
     int pwm = 160;
     if (speedLevel == 1) pwm = 100;
-    else if (speedLevel == 2) pwm = 160;
-    else if (speedLevel == 3) pwm = 210;
-    else if (speedLevel >= 4) pwm = 255;
+    else if (speedLevel == 2) pwm = 175;
+    else if (speedLevel >= 3) pwm = 255;
     analogWrite(ENA, pwm);
     digitalWrite(LED_PIN, HIGH);
   } else {
@@ -201,19 +203,69 @@ void readThermalSensor() {
     isPersonDetected = true;
     lastTargetTime = millis();
 
-    if (abs(targetOffset) > DEAD_BAND) {
-      int adjustment = round(targetOffset * TRACKING_GAIN);
-      setServo(fanAngle + adjustment);
-    }
+    if (currentMode == "auto") {
+      if (abs(targetOffset) > DEAD_BAND) {
+        int adjustment = round(targetOffset * TRACKING_GAIN);
+        setServo(fanAngle + adjustment);
+      }
 
-    int speed = 1;
-    if (highestTemp > 35.0) speed = 4;
-    else if (highestTemp > 33.5) speed = 3;
-    else if (highestTemp > 32.0) speed = 2;
-    setFan(true, speed);
+      if (fanPower) {
+        int speed = 1;
+        if (highestTemp > 33.5) speed = 3;
+        else if (highestTemp > 31.5) speed = 2;
+        setFan(true, speed);
+      } else {
+        setFan(false, 0);
+      }
+    }
   } else if (millis() - lastTargetTime > TARGET_TIMEOUT) {
     isPersonDetected = false;
-    setFan(false, 0);
+    if (currentMode == "auto") {
+      setFan(false, 0);
+    }
+  }
+}
+
+void fetchCommandsFromFirestore() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastCommandFetch < COMMAND_FETCH_INTERVAL) return;
+  lastCommandFetch = millis();
+
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/" + String(FAN_DOC_PATH);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  if (http.begin(client, url)) {
+    int httpCode = http.GET();
+    if (httpCode == 200) {
+      String payload = http.getString();
+      FirebaseJson doc;
+      doc.setJsonData(payload);
+      FirebaseJsonData data;
+
+      if (doc.get(data, "fields/mode/stringValue")) {
+        currentMode = data.stringValue;
+      }
+      if (doc.get(data, "fields/fanPower/booleanValue")) {
+        fanPower = data.boolValue;
+      }
+      if (currentMode == "manual") {
+        if (doc.get(data, "fields/fanSpeed/integerValue")) {
+          fanSpeed = data.intValue;
+        }
+        if (doc.get(data, "fields/fanAngle/doubleValue")) {
+          setServo((int)data.doubleValue);
+        } else if (doc.get(data, "fields/fanAngle/integerValue")) {
+          setServo(data.intValue);
+        }
+        setFan(fanPower, fanSpeed);
+      } else if (!fanPower) {
+        setFan(false, 0);
+      }
+    }
+    http.end();
   }
 }
 
@@ -294,6 +346,7 @@ void setup() {
 }
 
 void loop() {
+  fetchCommandsFromFirestore();
   readDHT();
   readThermalSensor();
   syncToFirestore();

@@ -210,9 +210,16 @@ void readThermalSensor() {
       }
 
       if (fanPower) {
-        int speed = 1;
-        if (highestTemp > 33.5) speed = 3;
-        else if (highestTemp > 31.5) speed = 2;
+        int thermalSpeed = 1;
+        if (highestTemp > 33.5) thermalSpeed = 3;
+        else if (highestTemp > 31.5) thermalSpeed = 2;
+
+        // Also scale speed based on DHT22 ambient room temperature
+        int roomSpeed = 1;
+        if (ambientTemp >= 32.0) roomSpeed = 3;       // Hot room -> HIGH
+        else if (ambientTemp >= 29.0) roomSpeed = 2;  // Warm room -> MED
+
+        int speed = max(thermalSpeed, roomSpeed);
         setFan(true, speed);
       } else {
         setFan(false, 0);
